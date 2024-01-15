@@ -1,0 +1,95 @@
+// Package config reads service configuration from the environment.
+package config
+
+import (
+	"fmt"
+	"log/slog"
+	"os"
+	"strconv"
+	"strings"
+)
+
+// ServiceName is the name this service uses as JWT audience and event source.
+const ServiceName = "inventory"
+
+type Config struct {
+	PGDSN            string
+	AMQPURL          string
+	JWTSecret        string
+	InternalAPIToken string
+	HTTPAddr         string
+	LogLevel         slog.Level
+
+	// MultiWarehouseSplit lets an order hold stock in more than one warehouse.
+	MultiWarehouseSplit bool
+}
+
+// Load reads the environment. It does not validate; call Require for the
+// settings a subcommand needs.
+func Load() (Config, error) {
+	c := Config{
+		PGDSN:            os.Getenv("PG_DSN"),
+		AMQPURL:          os.Getenv("AMQP_URL"),
+		JWTSecret:        os.Getenv("JWT_SECRET"),
+		InternalAPIToken: os.Getenv("INTERNAL_API_TOKEN"),
+		HTTPAddr:         envOr("HTTP_ADDR", ":8080"),
+	}
+
+	var err error
+	if v := os.Getenv("ENABLE_MULTI_WAREHOUSE_SPLIT"); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return c, fmt.Errorf("ENABLE_MULTI_WAREHOUSE_SPLIT: %w", err)
+		}
+		c.MultiWarehouseSplit = b
+	}
+
+	c.LogLevel, err = parseLevel(os.Getenv("LOG_LEVEL"))
+	if err != nil {
+		return c, err
+	}
+	return c, nil
+}
+
+// Require returns an error naming the first of the given variables that is unset.
+func Require(names ...string) error {
+	for _, n := range names {
+		if os.Getenv(n) == "" {
+			return fmt.Errorf("%s is required", n)
+		}
+	}
+	return nil
+}
+
+func envOr(name, def string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	return def
+}
+
+func envInt(name string, def int) (int, error) {
+	v := os.Getenv(name)
+	if v == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", name, err)
+	}
+	return n, nil
+}
+
+func parseLevel(s string) (slog.Level, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "info":
+		return slog.LevelInfo, nil
+	case "debug":
+		return slog.LevelDebug, nil
+	case "warn", "warning":
+		return slog.LevelWarn, nil
+	case "error":
+		return slog.LevelError, nil
+	}
+	return slog.LevelInfo, fmt.Errorf("LOG_LEVEL: unknown level %q", s)
+}
