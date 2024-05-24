@@ -27,15 +27,20 @@ type Store interface {
 	CreateReceipt(ctx context.Context, in store.ReceiptInput) (store.Receipt, error)
 	Adjust(ctx context.Context, in store.AdjustInput) (store.Adjustment, error)
 	ListMovements(ctx context.Context, f store.MovementFilter) ([]store.Movement, int, error)
+
+	HoldStock(ctx context.Context, in store.HoldInput) ([]store.Hold, error)
+	ReleaseHolds(ctx context.Context, orderID string) error
 }
 
 type Server struct {
 	store Store
 	auth  *auth.Verifier
+
+	splitWarehouses bool
 }
 
-func NewServer(s Store, v *auth.Verifier) *Server {
-	return &Server{store: s, auth: v}
+func NewServer(s Store, v *auth.Verifier, splitWarehouses bool) *Server {
+	return &Server{store: s, auth: v, splitWarehouses: splitWarehouses}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -72,6 +77,8 @@ func (s *Server) Handler() http.Handler {
 	r.Route("/internal", func(r chi.Router) {
 		r.Use(s.auth.RequireService)
 
+		r.Post("/holds", s.createHolds)
+		r.Delete("/holds/{order_id}", s.releaseHolds)
 		r.Get("/availability", s.availability)
 		r.Get("/skus", s.internalSKUs)
 	})
