@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.2.0 – 2024-06-18
+- Stock holds for orders.
+
 ## 1.1.0 – 2024-04-09
 - Movement ledger, adjustments.
 
