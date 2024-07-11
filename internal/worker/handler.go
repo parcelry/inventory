@@ -1,0 +1,187 @@
+// Package worker contains the event handlers run by `inventory worker`.
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+
+	"github.com/parcelry/inventory/internal/events"
+	"github.com/parcelry/inventory/internal/store"
+)
+
+// Store is the part of the store the handlers need.
+type Store interface {
+	ProcessOnce(ctx context.Context, eventID, eventType string, fn func(tx pgx.Tx) error) (bool, error)
+	UpsertProduct(ctx context.Context, tx pgx.Tx, p store.ProductUpsert) error
+	CommitTx(ctx context.Context, tx pgx.Tx, id, shipmentID, correlationID string) (bool, error)
+	ReleaseTx(ctx context.Context, tx pgx.Tx, id, final string) (bool, error)
+	ActiveReservationForOrder(ctx context.Context, tx pgx.Tx, orderID string) (string, error)
+}
+
+type Handler struct {
+	store Store
+}
+
+func NewHandler(s Store) *Handler { return &Handler{store: s} }
+
+// Handle dispatches one event. Every event is recorded in processed_events
+// in the same transaction as its effects, so redeliveries are harmless.
+func (h *Handler) Handle(ctx context.Context, env events.Envelope) error {
+	log := slog.With("event_id", env.ID, "event_type", env.Type)
+
+	var fn func(tx pgx.Tx) error
+	switch env.Type {
+	case events.TypeProductCreated, events.TypeProductUpdated:
+		var d events.ProductData
+		if err := decode(env, &d); err != nil {
+			return err
+		}
+		if !isUUID(d.CustomerID) || d.SKU == "" {
+			return fmt.Errorf("%s without customer_id/sku: %w", env.Type, events.ErrPermanent)
+		}
+		fn = func(tx pgx.Tx) error { return h.upsertProduct(ctx, tx, d) }
+
+	case events.TypeShipmentCreated:
+		var d events.ShipmentCreatedData
+		if err := decode(env, &d); err != nil {
+			return err
+		}
+		if !isUUID(d.ReservationID) && !isUUID(d.OrderID) {
+			return fmt.Errorf("%s without reservation_id/order_id: %w", env.Type, events.ErrPermanent)
+		}
+		fn = func(tx pgx.Tx) error { return h.commit(ctx, tx, log, env, d) }
+
+	case events.TypeOrderCancelled:
+		var d events.OrderCancelledData
+		if err := decode(env, &d); err != nil {
+			return err
+		}
+		fn = func(tx pgx.Tx) error { return h.cancel(ctx, tx, log, d) }
+
+	default:
+		log.Debug("ignoring event")
+		return nil
+	}
+
+	dup, err := h.store.ProcessOnce(ctx, env.ID, env.Type, fn)
+	if err != nil {
+		return err
+	}
+	if dup {
+		log.Info("event already processed, skipping")
+		return nil
+	}
+	log.Info("event processed", "source", env.Source)
+	return nil
+}
+
+func decode(env events.Envelope, v any) error {
+	if err := json.Unmarshal(env.Data, v); err != nil {
+		return fmt.Errorf("%s data: %v: %w", env.Type, err, events.ErrPermanent)
+	}
+	return nil
+}
+
+func isUUID(s string) bool {
+	_, err := uuid.Parse(s)
+	return err == nil
+}
+
+func (h *Handler) upsertProduct(ctx context.Context, tx pgx.Tx, d events.ProductData) error {
+	p := store.ProductUpsert{
+		CustomerID: d.CustomerID,
+		SKU:        d.SKU,
+		Name:       d.Name,
+		Active:     true,
+	}
+	if isUUID(d.ProductID) {
+		p.ProductID = d.ProductID
+	}
+	if d.WeightGrams != nil {
+		p.WeightGrams = *d.WeightGrams
+	}
+	if d.LengthMM != nil {
+		p.LengthMM = *d.LengthMM
+	}
+	if d.WidthMM != nil {
+		p.WidthMM = *d.WidthMM
+	}
+	if d.HeightMM != nil {
+		p.HeightMM = *d.HeightMM
+	}
+	if d.Active != nil {
+		p.Active = *d.Active
+	}
+	return h.store.UpsertProduct(ctx, tx, p)
+}
+
+func (h *Handler) commit(ctx context.Context, tx pgx.Tx, log *slog.Logger, env events.Envelope, d events.ShipmentCreatedData) error {
+	id := d.ReservationID
+	if !isUUID(id) {
+		var err error
+		id, err = h.store.ActiveReservationForOrder(ctx, tx, d.OrderID)
+		if errors.Is(err, store.ErrNotFound) {
+			log.Error("shipment created for order without active reservation", "order_id", d.OrderID, "shipment_id", d.ShipmentID)
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+	shipmentID := d.ShipmentID
+	if !isUUID(shipmentID) {
+		shipmentID = ""
+	}
+	corr := env.ID
+	if env.CorrelationID != nil && *env.CorrelationID != "" {
+		corr = *env.CorrelationID
+	}
+	committed, err := h.store.CommitTx(ctx, tx, id, shipmentID, corr)
+	if errors.Is(err, store.ErrNotFound) {
+		// Nothing to commit against: the reservation is unknown, or was
+		// released or expired before the label was bought. Needs a human.
+		log.Error("cannot commit reservation", "reservation_id", id, "order_id", d.OrderID, "shipment_id", d.ShipmentID, "err", err)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !committed {
+		log.Info("reservation already committed", "reservation_id", id)
+	}
+	return nil
+}
+
+func (h *Handler) cancel(ctx context.Context, tx pgx.Tx, log *slog.Logger, d events.OrderCancelledData) error {
+	var id string
+	if d.ReservationID != nil && isUUID(*d.ReservationID) {
+		id = *d.ReservationID
+	} else if isUUID(d.OrderID) {
+		var err error
+		id, err = h.store.ActiveReservationForOrder(ctx, tx, d.OrderID)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	} else {
+		return nil
+	}
+	_, err := h.store.ReleaseTx(ctx, tx, id, store.StatusReleased)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		log.Warn("cancelled order references unknown reservation", "reservation_id", id)
+		return nil
+	case errors.Is(err, store.ErrCommitted):
+		log.Warn("order cancelled after its reservation was committed; stock stays shipped", "reservation_id", id, "order_id", d.OrderID)
+		return nil
+	}
+	return err
+}

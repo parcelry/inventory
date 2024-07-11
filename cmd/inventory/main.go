@@ -1,6 +1,7 @@
 // Command inventory is the Parcelry inventory service.
 //
 //	inventory serve     HTTP API
+//	inventory worker    event consumer
 //	inventory migrate   apply database migrations
 package main
 
@@ -19,14 +20,16 @@ import (
 	"github.com/parcelry/inventory/internal/api"
 	"github.com/parcelry/inventory/internal/auth"
 	"github.com/parcelry/inventory/internal/config"
+	"github.com/parcelry/inventory/internal/events"
 	"github.com/parcelry/inventory/internal/migrate"
 	"github.com/parcelry/inventory/internal/store"
+	"github.com/parcelry/inventory/internal/worker"
 	"github.com/parcelry/inventory/migrations"
 )
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: inventory serve|migrate")
+		fmt.Fprintln(os.Stderr, "usage: inventory serve|worker|migrate")
 		os.Exit(2)
 	}
 	cfg, err := config.Load()
@@ -42,6 +45,8 @@ func main() {
 	switch os.Args[1] {
 	case "serve":
 		err = serve(ctx, cfg)
+	case "worker":
+		err = runWorker(ctx, cfg)
 	case "migrate":
 		err = runMigrate(ctx, cfg)
 	default:
@@ -75,7 +80,7 @@ func serve(ctx context.Context, cfg config.Config) error {
 
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,
-		Handler:           api.NewServer(st, auth.NewVerifier(cfg.JWTSecret, cfg.InternalAPIToken)).Handler(),
+		Handler:           api.NewServer(st, auth.NewVerifier(cfg.JWTSecret, cfg.InternalAPIToken), cfg.MultiWarehouseSplit).Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	errc := make(chan error, 1)
@@ -92,4 +97,18 @@ func serve(ctx context.Context, cfg config.Config) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	return srv.Shutdown(shutdownCtx)
+}
+
+func runWorker(ctx context.Context, cfg config.Config) error {
+	if err := config.Require("PG_DSN", "AMQP_URL"); err != nil {
+		return err
+	}
+	st, err := store.Open(ctx, cfg.PGDSN)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	slog.Info("worker started")
+	return events.NewConsumer(cfg.AMQPURL, worker.NewHandler(st).Handle).Run(ctx)
 }
