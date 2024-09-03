@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.3.0 – 2024-09-03
+- Idempotent consumer (`processed_events`).
+
 ## 1.2.0 – 2024-06-18
 - Stock holds for orders.
 
