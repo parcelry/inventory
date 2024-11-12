@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.4.0 – 2024-11-12
+- Item dimensions from product events.
+
 ## 1.3.0 – 2024-09-03
 - Idempotent consumer (`processed_events`).
 
