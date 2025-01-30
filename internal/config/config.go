@@ -7,20 +7,23 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ServiceName is the name this service uses as JWT audience and event source.
 const ServiceName = "inventory"
 
 type Config struct {
-	PGDSN            string
-	AMQPURL          string
-	JWTSecret        string
-	InternalAPIToken string
-	HTTPAddr         string
-	LogLevel         slog.Level
+	PGDSN             string
+	AMQPURL           string
+	JWTSecret         string
+	ServiceAuthSecret string
+	InternalAPIToken  string
+	HTTPAddr          string
+	ReservationTTL    time.Duration
+	LogLevel          slog.Level
 
-	// MultiWarehouseSplit lets an order hold stock in more than one warehouse.
+	// MultiWarehouseSplit allowed an order to be reserved across warehouses.
 	MultiWarehouseSplit bool
 }
 
@@ -28,14 +31,23 @@ type Config struct {
 // settings a subcommand needs.
 func Load() (Config, error) {
 	c := Config{
-		PGDSN:            os.Getenv("PG_DSN"),
-		AMQPURL:          os.Getenv("AMQP_URL"),
-		JWTSecret:        os.Getenv("JWT_SECRET"),
-		InternalAPIToken: os.Getenv("INTERNAL_API_TOKEN"),
-		HTTPAddr:         envOr("HTTP_ADDR", ":8080"),
+		PGDSN:             os.Getenv("PG_DSN"),
+		AMQPURL:           os.Getenv("AMQP_URL"),
+		JWTSecret:         os.Getenv("JWT_SECRET"),
+		ServiceAuthSecret: os.Getenv("SERVICE_AUTH_SECRET"),
+		InternalAPIToken:  os.Getenv("INTERNAL_API_TOKEN"),
+		HTTPAddr:          envOr("HTTP_ADDR", ":8080"),
 	}
 
-	var err error
+	ttl, err := envInt("RESERVATION_TTL_HOURS", 24)
+	if err != nil {
+		return c, err
+	}
+	if ttl <= 0 {
+		return c, fmt.Errorf("RESERVATION_TTL_HOURS must be positive, got %d", ttl)
+	}
+	c.ReservationTTL = time.Duration(ttl) * time.Hour
+
 	if v := os.Getenv("ENABLE_MULTI_WAREHOUSE_SPLIT"); v != "" {
 		b, err := strconv.ParseBool(v)
 		if err != nil {

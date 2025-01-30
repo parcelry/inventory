@@ -28,19 +28,18 @@ type Store interface {
 	Adjust(ctx context.Context, in store.AdjustInput) (store.Adjustment, error)
 	ListMovements(ctx context.Context, f store.MovementFilter) ([]store.Movement, int, error)
 
-	HoldStock(ctx context.Context, in store.HoldInput) ([]store.Hold, error)
-	ReleaseHolds(ctx context.Context, orderID string) error
+	ListReservations(ctx context.Context, f store.ReservationFilter) ([]store.Reservation, int, error)
+	Reserve(ctx context.Context, in store.ReserveInput) (store.Reservation, bool, error)
+	Release(ctx context.Context, id string) error
 }
 
 type Server struct {
 	store Store
 	auth  *auth.Verifier
-
-	splitWarehouses bool
 }
 
-func NewServer(s Store, v *auth.Verifier, splitWarehouses bool) *Server {
-	return &Server{store: s, auth: v, splitWarehouses: splitWarehouses}
+func NewServer(s Store, v *auth.Verifier) *Server {
+	return &Server{store: s, auth: v}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -64,8 +63,10 @@ func (s *Server) Handler() http.Handler {
 		r.Get("/skus", s.listSKUs)
 		r.Get("/skus/{sku}", s.getSKU)
 		r.Patch("/skus/{sku}", s.patchSKU)
+		r.Get("/stock", s.listStock)
 		r.Get("/stock-levels", s.listStockLevels)
 		r.Get("/movements", s.listMovements)
+		r.Get("/reservations", s.listReservations)
 
 		r.Group(func(r chi.Router) {
 			r.Use(auth.RequireStaff)
@@ -77,8 +78,8 @@ func (s *Server) Handler() http.Handler {
 	r.Route("/internal", func(r chi.Router) {
 		r.Use(s.auth.RequireService)
 
-		r.Post("/holds", s.createHolds)
-		r.Delete("/holds/{order_id}", s.releaseHolds)
+		r.Post("/reservations", s.createReservation)
+		r.Delete("/reservations/{id}", s.releaseReservation)
 		r.Get("/availability", s.availability)
 		r.Get("/skus", s.internalSKUs)
 	})
