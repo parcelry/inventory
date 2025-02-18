@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.0.0 – 2025-02-18
+- Reservations redesigned: one reservation per order, always from a single
+  warehouse, all-or-nothing. Replaces per-line stock holds.
+- `GET /v1/stock` replaces `GET /v1/stock-levels` (kept as an alias).
+- Envelope v2 for published events.
+
 ## 1.4.0 – 2024-11-12
 - Item dimensions from product events.
 
