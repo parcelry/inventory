@@ -20,7 +20,10 @@ type Config struct {
 	ServiceAuthSecret string
 	InternalAPIToken  string
 	HTTPAddr          string
+	WorkerHealthAddr  string
 	ReservationTTL    time.Duration
+	SweepInterval     time.Duration
+	LowStockInterval  time.Duration
 	LogLevel          slog.Level
 
 	// MultiWarehouseSplit allowed an order to be reserved across warehouses.
@@ -37,16 +40,29 @@ func Load() (Config, error) {
 		ServiceAuthSecret: os.Getenv("SERVICE_AUTH_SECRET"),
 		InternalAPIToken:  os.Getenv("INTERNAL_API_TOKEN"),
 		HTTPAddr:          envOr("HTTP_ADDR", ":8080"),
+		WorkerHealthAddr:  envOr("WORKER_HEALTH_ADDR", ":8081"),
 	}
 
-	ttl, err := envInt("RESERVATION_TTL_HOURS", 24)
+	ttl, err := envInt("RESERVATION_TTL_MINUTES", 60)
 	if err != nil {
 		return c, err
 	}
 	if ttl <= 0 {
-		return c, fmt.Errorf("RESERVATION_TTL_HOURS must be positive, got %d", ttl)
+		return c, fmt.Errorf("RESERVATION_TTL_MINUTES must be positive, got %d", ttl)
 	}
-	c.ReservationTTL = time.Duration(ttl) * time.Hour
+	c.ReservationTTL = time.Duration(ttl) * time.Minute
+
+	sweep, err := envInt("SWEEP_INTERVAL_SECONDS", 60)
+	if err != nil {
+		return c, err
+	}
+	c.SweepInterval = time.Duration(sweep) * time.Second
+
+	low, err := envInt("LOW_STOCK_SCAN_SECONDS", 300)
+	if err != nil {
+		return c, err
+	}
+	c.LowStockInterval = time.Duration(low) * time.Second
 
 	if v := os.Getenv("ENABLE_MULTI_WAREHOUSE_SPLIT"); v != "" {
 		b, err := strconv.ParseBool(v)
