@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.1.0 – 2025-04-08
+- `reservation.expired` and the expiry sweeper.
+- Reservation TTL is configured in minutes (`RESERVATION_TTL_MINUTES`).
+
 ## 2.0.0 – 2025-02-18
 - Reservations redesigned: one reservation per order, always from a single
   warehouse, all-or-nothing. Replaces per-line stock holds.
