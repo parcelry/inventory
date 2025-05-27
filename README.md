@@ -132,3 +132,9 @@ make test                # unit tests
 make test-integration    # also runs the store tests, needs Postgres (TEST_PG_DSN)
 make test-ci             # everything in containers, uses docker-compose.ci.yml
 ```
+
+## Releases
+
+Pushing to `main` builds `ghcr.io/parcelry/inventory:main` and
+`:sha-<short sha>`. Pushing a `vX.Y.Z` tag builds `:X.Y.Z`. See
+[CHANGELOG.md](CHANGELOG.md).

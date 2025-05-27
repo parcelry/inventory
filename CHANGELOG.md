@@ -1,5 +1,8 @@
 # Changelog
 
+## 2.2.0 – 2025-05-27
+- Events go through a transactional outbox.
+
 ## 2.1.0 – 2025-04-08
 - `reservation.expired` and the expiry sweeper.
 - Reservation TTL is configured in minutes (`RESERVATION_TTL_MINUTES`).
