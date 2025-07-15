@@ -1,5 +1,8 @@
 # Changelog
 
+## 2.3.0 – 2025-07-15
+- One live reservation per order enforced by a unique index.
+
 ## 2.2.0 – 2025-05-27
 - Events go through a transactional outbox.
 
