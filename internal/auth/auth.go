@@ -1,5 +1,5 @@
-// Package auth verifies user JWTs issued by core-api and the internal API
-// token on /internal.
+// Package auth verifies user JWTs issued by core-api and service-to-service
+// tokens on /internal.
 package auth
 
 import (
@@ -12,7 +12,8 @@ import (
 )
 
 const (
-	userIssuer = "parcelry-core"
+	userIssuer    = "parcelry-core"
+	internalScope = "internal"
 
 	RoleStaff         = "staff"
 	RoleMerchantAdmin = "merchant_admin"
@@ -38,14 +39,26 @@ type userClaims struct {
 	jwt.RegisteredClaims
 }
 
-// Verifier checks tokens against the configured secrets.
-type Verifier struct {
-	jwtSecret   []byte
-	legacyToken string
+type serviceClaims struct {
+	Scope string `json:"scope"`
+	jwt.RegisteredClaims
 }
 
-func NewVerifier(jwtSecret, legacyToken string) *Verifier {
-	return &Verifier{jwtSecret: []byte(jwtSecret), legacyToken: legacyToken}
+// Verifier checks tokens against the configured secrets.
+type Verifier struct {
+	jwtSecret     []byte
+	serviceSecret []byte
+	legacyToken   string
+	audience      string
+}
+
+func NewVerifier(jwtSecret, serviceSecret, legacyToken, audience string) *Verifier {
+	return &Verifier{
+		jwtSecret:     []byte(jwtSecret),
+		serviceSecret: []byte(serviceSecret),
+		legacyToken:   legacyToken,
+		audience:      audience,
+	}
 }
 
 // VerifyUser validates a core-api user token and returns its principal.
@@ -75,6 +88,27 @@ func (v *Verifier) VerifyUser(token string) (Principal, error) {
 	return p, nil
 }
 
+// VerifyService validates a service token and returns the calling service.
+func (v *Verifier) VerifyService(token string) (string, error) {
+	var claims serviceClaims
+	_, err := jwt.ParseWithClaims(token, &claims,
+		func(*jwt.Token) (any, error) { return v.serviceSecret, nil },
+		jwt.WithValidMethods([]string{"HS256"}),
+		jwt.WithAudience(v.audience),
+		jwt.WithExpirationRequired(),
+	)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrInvalidToken, err)
+	}
+	if claims.Scope != internalScope {
+		return "", fmt.Errorf("%w: scope %q", ErrInvalidToken, claims.Scope)
+	}
+	if claims.Issuer == "" {
+		return "", fmt.Errorf("%w: missing iss", ErrInvalidToken)
+	}
+	return claims.Issuer, nil
+}
+
 // LegacyTokenOK reports whether tok matches INTERNAL_API_TOKEN.
 func (v *Verifier) LegacyTokenOK(tok string) bool {
 	if v.legacyToken == "" || tok == "" {
@@ -85,7 +119,10 @@ func (v *Verifier) LegacyTokenOK(tok string) bool {
 
 type ctxKey int
 
-const principalKey ctxKey = iota
+const (
+	principalKey ctxKey = iota
+	callerKey
+)
 
 func WithPrincipal(ctx context.Context, p Principal) context.Context {
 	return context.WithValue(ctx, principalKey, p)
@@ -95,4 +132,10 @@ func WithPrincipal(ctx context.Context, p Principal) context.Context {
 func PrincipalFrom(ctx context.Context) (Principal, bool) {
 	p, ok := ctx.Value(principalKey).(Principal)
 	return p, ok
+}
+
+// CallerFrom returns the calling service set by RequireService.
+func CallerFrom(ctx context.Context) string {
+	s, _ := ctx.Value(callerKey).(string)
+	return s
 }

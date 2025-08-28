@@ -1,11 +1,20 @@
 package auth
 
 import (
+	"context"
 	"encoding/json"
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync/atomic"
 )
+
+// legacyTokenUses counts /internal requests authenticated with the static
+// X-Internal-Token header since process start.
+var legacyTokenUses atomic.Int64
+
+// LegacyTokenUses returns the number of requests that used X-Internal-Token.
+func LegacyTokenUses() int64 { return legacyTokenUses.Load() }
 
 func bearer(r *http.Request) string {
 	h := r.Header.Get("Authorization")
@@ -56,14 +65,33 @@ func RequireStaff(next http.Handler) http.Handler {
 	})
 }
 
-// RequireService authenticates /internal requests with the shared
-// X-Internal-Token.
+// RequireService authenticates /internal requests. A service JWT is
+// preferred; callers still on parcelry-common v1 send X-Internal-Token.
 func (v *Verifier) RequireService(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !v.LegacyTokenOK(r.Header.Get("X-Internal-Token")) {
-			deny(w, http.StatusUnauthorized, "unauthorized", "invalid internal token")
+		if tok := bearer(r); tok != "" {
+			caller, err := v.VerifyService(tok)
+			if err != nil {
+				slog.Debug("service token rejected", "err", err)
+				deny(w, http.StatusUnauthorized, "unauthorized", "invalid service token")
+				return
+			}
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), callerKey, caller)))
 			return
 		}
-		next.ServeHTTP(w, r)
+
+		if legacy := r.Header.Get("X-Internal-Token"); legacy != "" {
+			if !v.LegacyTokenOK(legacy) {
+				deny(w, http.StatusUnauthorized, "unauthorized", "invalid internal token")
+				return
+			}
+			n := legacyTokenUses.Add(1)
+			slog.Warn("legacy X-Internal-Token used",
+				"path", r.URL.Path, "user_agent", r.UserAgent(), "count", n)
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), callerKey, "legacy")))
+			return
+		}
+
+		deny(w, http.StatusUnauthorized, "unauthorized", "missing service token")
 	})
 }
