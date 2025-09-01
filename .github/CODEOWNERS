@@ -1,1 +1,3 @@
-*  @parcelry/wms-team
+*                 @parcelry/fulfilment-platform
+/migrations/      @parcelry/wms-team
+/internal/store/  @parcelry/wms-team
