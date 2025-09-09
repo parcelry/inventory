@@ -1,5 +1,8 @@
 # Changelog
 
+## 2.4.0 – 2025-09-09
+- Service JWT auth on `/internal`. `X-Internal-Token` keeps working.
+
 ## 2.3.0 – 2025-07-15
 - One live reservation per order enforced by a unique index.
 
