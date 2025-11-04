@@ -1,5 +1,8 @@
 # Changelog
 
+## 2.5.0 – 2025-11-04
+- Ledger column `kind` renamed to `movement_type`; old hold/unhold/ship values migrated.
+
 ## 2.4.0 – 2025-09-09
 - Service JWT auth on `/internal`. `X-Internal-Token` keeps working.
 
