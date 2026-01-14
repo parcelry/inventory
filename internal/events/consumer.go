@@ -17,7 +17,7 @@ const (
 	MaxDeliveries = 5
 
 	attemptHeader = "x-parcelry-attempt"
-	prefetch      = 50
+	prefetch      = 10
 )
 
 // Handler processes one event. Returning an error retries the message.
