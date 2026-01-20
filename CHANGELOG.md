@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.6.0 – 2026-01-20
+- `GET /internal/skus` returns dimensions.
+- Request id middleware; `X-Request-Id` is echoed.
+
 ## 2.5.0 – 2025-11-04
 - Ledger column `kind` renamed to `movement_type`; old hold/unhold/ship values migrated.
 
