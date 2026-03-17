@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.7.0 – 2026-03-17
+- `POST /internal/reservations` for an order whose reservation is already committed returns that reservation.
+- Published outbox rows and old `processed_events` rows are pruned.
+
 ## 2.6.0 – 2026-01-20
 - `GET /internal/skus` returns dimensions.
 - Request id middleware; `X-Request-Id` is echoed.
