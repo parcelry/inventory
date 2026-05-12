@@ -1,5 +1,8 @@
 # Changelog
 
+## 2.8.0 – 2026-05-12
+- Failed messages are retried with an attempt header and dead-lettered after 5 deliveries.
+
 ## 2.7.0 – 2026-03-17
 - `POST /internal/reservations` for an order whose reservation is already committed returns that reservation.
 - Published outbox rows and old `processed_events` rows are pruned.
