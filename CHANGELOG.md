@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.9.0 – 2026-07-02
+- `stock.low` is sent once per low-stock episode instead of on every scan.
+- Low-stock scan picks up reorder point changes.
+
 ## 2.8.0 – 2026-05-12
 - Failed messages are retried with an attempt header and dead-lettered after 5 deliveries.
 
