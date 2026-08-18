@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"sort"
 
 	"github.com/jackc/pgx/v5"
 
@@ -147,7 +148,11 @@ func (s *Store) CreateReceipt(ctx context.Context, in ReceiptInput) (Receipt, er
 		}
 		out.CreatedAt = out.CreatedAt.UTC()
 
-		for _, l := range lines {
+		// Touch stock rows in item id order, the same order reservations lock
+		// them in.
+		byItem := append([]reservation.Line(nil), lines...)
+		sort.Slice(byItem, func(a, b int) bool { return ids[byItem[a].SKU] < ids[byItem[b].SKU] })
+		for _, l := range byItem {
 			itemID := ids[l.SKU]
 			if _, err := tx.Exec(ctx,
 				`INSERT INTO receipt_lines (receipt_id, item_id, quantity) VALUES ($1, $2, $3)`,
