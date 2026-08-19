@@ -1,5 +1,8 @@
 # Changelog
 
+## 2.9.1 – 2026-08-19
+- Receipts lock stock rows in the same order as reservations (deadlock under load).
+
 ## 2.9.0 – 2026-07-02
 - `stock.low` is sent once per low-stock episode instead of on every scan.
 - Low-stock scan picks up reorder point changes.
