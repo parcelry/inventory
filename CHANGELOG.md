@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.10.0 – 2026-10-06
+- `GET /v1/movements` accepts `?warehouse=`.
+- Index on `stock_movements (warehouse_id, created_at)`.
+
 ## 2.9.1 – 2026-08-19
 - Receipts lock stock rows in the same order as reservations (deadlock under load).
 
