@@ -18,6 +18,10 @@ const (
 
 	attemptHeader = "x-parcelry-attempt"
 	prefetch      = 10
+
+	// handlerTimeout bounds one handler call so a hung database connection
+	// cannot stall the queue.
+	handlerTimeout = 30 * time.Second
 )
 
 // Handler processes one event. Returning an error retries the message.
@@ -161,7 +165,9 @@ func (c *Consumer) handle(ctx context.Context, ch *amqp.Channel, d amqp.Delivery
 	}
 	log := slog.With("event_id", env.ID, "event_type", env.Type, "attempt", attempt(d.Headers))
 
-	herr := c.handler(ctx, env)
+	hctx, cancel := context.WithTimeout(ctx, handlerTimeout)
+	herr := c.handler(hctx, env)
+	cancel()
 	if herr == nil {
 		return d.Ack(false)
 	}
