@@ -119,6 +119,16 @@ func TestDecodeV1Only(t *testing.T) {
 	}
 }
 
+func TestDecodeFractionalSeconds(t *testing.T) {
+	env, err := Decode([]byte(`{"id":"3d1f1c0e-6f0a-4a7e-9a59-0f4d7b0f1a16","type":"x","occurred_at":"2026-12-01T10:00:00.123Z","data":{}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !env.OccurredAt.Equal(time.Date(2026, 12, 1, 10, 0, 0, 123000000, time.UTC)) {
+		t.Errorf("occurred_at = %v", env.OccurredAt)
+	}
+}
+
 func TestDecodeRejects(t *testing.T) {
 	for name, body := range map[string]string{
 		"not json":  `{`,

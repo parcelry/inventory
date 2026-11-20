@@ -20,7 +20,8 @@ LABEL org.opencontainers.image.description="Parcelry inventory service"
 
 COPY --from=build /out/inventory /inventory
 
-USER nonroot:nonroot
+# numeric so runAsNonRoot can be verified
+USER 65532:65532
 EXPOSE 8080
 ENTRYPOINT ["/inventory"]
 CMD ["serve"]
