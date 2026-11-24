@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.11.0 – 2026-11-24
+- Worker serves `/healthz` and `/readyz` on `WORKER_HEALTH_ADDR`.
+- Handler calls are bounded to 30 s so a hung connection cannot stall the queue.
+- Image runs as numeric UID 65532.
+
 ## 2.10.0 – 2026-10-06
 - `GET /v1/movements` accepts `?warehouse=`.
 - Index on `stock_movements (warehouse_id, created_at)`.
