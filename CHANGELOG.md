@@ -1,5 +1,8 @@
 # Changelog
 
+## 2.11.2 – 2026-12-01
+- `shipment.created` naming a released, expired or unknown reservation commits the order's active reservation instead of being dropped; `reservation.committed` carries the id that was committed.
+
 ## 2.11.1 – 2026-12-01
 - Worker consumes `shipment.voided`: a committed reservation whose shipment is voided is restocked (`on_hand` restored, `restock` ledger movement) and ends as `released`.
 - New ledger movement type `restock` (migration 0015).
