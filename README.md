@@ -91,6 +91,11 @@ A reservation moves through `active` → `committed`, or `active` → `released`
 - **reserve** raises `reserved` on the stock rows of the chosen warehouse.
 - **commit** happens when shipping publishes `shipment.created`: `on_hand` and
   `reserved` both drop, and `reservation.committed` is published.
+  If the reservation the event names is unknown, released or expired and the
+  event's order has an active reservation (core-api reserved again), that one
+  is committed instead: `reservation.committed` carries its id and the worker
+  logs a warning with both ids. Without an active reservation for the order
+  nothing is committed and the worker logs `cannot commit reservation`.
 - **release** (core-api cancelling an order) gives the stock back. A committed
   reservation cannot be released: `DELETE /internal/reservations/{id}` answers
   `409`.

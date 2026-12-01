@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -322,6 +323,58 @@ func (s *Store) CommitTx(ctx context.Context, tx pgx.Tx, id, shipmentID, correla
 		}
 	}
 	return true, nil
+}
+
+// CommitActiveForOrderTx commits the order's active reservation for a
+// shipment whose event named another reservation, staleID, that CommitTx
+// refused with ErrNotFound: core-api reserves again after an expiry or a
+// release, and shipping may still carry the id of the earlier reservation.
+//
+// It returns the reservation the shipment is committed against. committed is
+// false when that reservation was already committed for this shipment by an
+// earlier event. ErrNotFound means there is nothing to commit and nothing
+// changed: the order has no active reservation, the active reservation
+// belongs to another customer than customerID (not checked when customerID
+// is empty), or staleID is a reservation of another order.
+func (s *Store) CommitActiveForOrderTx(ctx context.Context, tx pgx.Tx, staleID, orderID, customerID, shipmentID, correlationID string) (id string, committed bool, err error) {
+	var staleOrder string
+	err = tx.QueryRow(ctx, `SELECT order_id::text FROM reservations WHERE id = $1`, staleID).Scan(&staleOrder)
+	switch {
+	case isNoRows(err):
+		// unknown id: the order alone decides
+	case err != nil:
+		return "", false, err
+	case staleOrder != orderID:
+		return "", false, fmt.Errorf("reservation %s belongs to order %s, not %s: %w", staleID, staleOrder, orderID, ErrNotFound)
+	}
+
+	// At most one reservation per order is active or committed.
+	var status, owner string
+	var shipment *string
+	err = tx.QueryRow(ctx, `
+		SELECT id, status, customer_id::text, shipment_id::text FROM reservations
+		WHERE order_id = $1 AND status IN ('active', 'committed')`, orderID).Scan(&id, &status, &owner, &shipment)
+	if isNoRows(err) {
+		return "", false, ErrNotFound
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if customerID != "" && owner != customerID {
+		return "", false, fmt.Errorf("reservation %s of order %s belongs to another customer: %w", id, orderID, ErrNotFound)
+	}
+	if status == StatusCommitted {
+		if shipmentID != "" && shipment != nil && strings.EqualFold(*shipment, shipmentID) {
+			return id, false, nil
+		}
+		return "", false, ErrNotFound
+	}
+	// CommitTx checks the status again under the row lock.
+	committed, err = s.CommitTx(ctx, tx, id, shipmentID, correlationID)
+	if err != nil {
+		return "", false, err
+	}
+	return id, committed, nil
 }
 
 // RestockVoidedTx reverses the commit of the reservation behind a voided

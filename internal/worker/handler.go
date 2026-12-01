@@ -20,6 +20,7 @@ type Store interface {
 	ProcessOnce(ctx context.Context, eventID, eventType string, fn func(tx pgx.Tx) error) (bool, error)
 	UpsertProduct(ctx context.Context, tx pgx.Tx, p store.ProductUpsert) error
 	CommitTx(ctx context.Context, tx pgx.Tx, id, shipmentID, correlationID string) (bool, error)
+	CommitActiveForOrderTx(ctx context.Context, tx pgx.Tx, staleID, orderID, customerID, shipmentID, correlationID string) (string, bool, error)
 	ReleaseTx(ctx context.Context, tx pgx.Tx, id, final string) (bool, error)
 	ActiveReservationForOrder(ctx context.Context, tx pgx.Tx, orderID string) (string, error)
 	RestockVoidedTx(ctx context.Context, tx pgx.Tx, shipmentID, orderID string) (string, bool, error)
@@ -144,7 +145,8 @@ func (h *Handler) upsertProduct(ctx context.Context, tx pgx.Tx, d events.Product
 
 func (h *Handler) commit(ctx context.Context, tx pgx.Tx, log *slog.Logger, env events.Envelope, d events.ShipmentCreatedData) error {
 	id := d.ReservationID
-	if !isUUID(id) {
+	named := isUUID(id)
+	if !named {
 		var err error
 		id, err = h.store.ActiveReservationForOrder(ctx, tx, d.OrderID)
 		if errors.Is(err, store.ErrNotFound) {
@@ -165,9 +167,31 @@ func (h *Handler) commit(ctx context.Context, tx pgx.Tx, log *slog.Logger, env e
 	}
 	committed, err := h.store.CommitTx(ctx, tx, id, shipmentID, corr)
 	if errors.Is(err, store.ErrNotFound) {
-		// Nothing to commit against: the reservation is unknown, or was
-		// released or expired before the label was bought. Needs a human.
-		log.Error("cannot commit reservation", "reservation_id", id, "order_id", d.OrderID, "shipment_id", d.ShipmentID, "err", err)
+		orderID := canonicalUUID(d.OrderID)
+		if !named || orderID == "" {
+			// Nothing else to try: the id came from the order, or the event
+			// names no order to look for another reservation under.
+			log.Error("cannot commit reservation", "reservation_id", id, "order_id", d.OrderID, "shipment_id", d.ShipmentID, "err", err)
+			return nil
+		}
+		// The named reservation is unknown, or was released or expired
+		// before the label was bought. core-api reserves again in that case,
+		// so the shipment belongs to the order's active reservation.
+		actual, committed, serr := h.store.CommitActiveForOrderTx(ctx, tx, canonicalUUID(id), orderID, canonicalUUID(d.CustomerID), shipmentID, corr)
+		if errors.Is(serr, store.ErrNotFound) {
+			// Nothing to commit against. Needs a human.
+			log.Error("cannot commit reservation", "reservation_id", id, "order_id", d.OrderID, "shipment_id", d.ShipmentID, "err", err, "order_err", serr)
+			return nil
+		}
+		if serr != nil {
+			return serr
+		}
+		if !committed {
+			log.Info("reservation already committed", "reservation_id", actual, "stale_reservation_id", id)
+			return nil
+		}
+		log.Warn("shipment names a stale reservation; committed the order's active reservation instead",
+			"stale_reservation_id", id, "reservation_id", actual, "order_id", d.OrderID, "shipment_id", d.ShipmentID)
 		return nil
 	}
 	if err != nil {

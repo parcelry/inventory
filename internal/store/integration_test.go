@@ -907,6 +907,310 @@ func TestRestockRearmsLowStockAlert(t *testing.T) {
 	}
 }
 
+// ship handles one shipment.created event that names a reservation, the way
+// the worker does: commit the named reservation and, if that one is unknown,
+// released or expired, the order's active reservation instead. id is the
+// reservation the shipment ended up committed against, "" if none.
+func ship(t *testing.T, s *Store, eventID, named, order, cust, shipment string) (dup, committed bool, id string) {
+	t.Helper()
+	ctx := context.Background()
+	dup, err := s.ProcessOnce(ctx, eventID, events.TypeShipmentCreated, func(tx pgx.Tx) error {
+		var err error
+		committed, err = s.CommitTx(ctx, tx, named, shipment, eventID)
+		if err == nil {
+			id = named
+			return nil
+		}
+		if !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		id, committed, err = s.CommitActiveForOrderTx(ctx, tx, named, order, cust, shipment, eventID)
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatalf("ship: %v", err)
+	}
+	return dup, committed, id
+}
+
+// reserveAgain makes the reservation core-api asks for after the order's
+// earlier one expired or was released.
+func reserveAgain(t *testing.T, s *Store, cust, order string, lines ...reservation.Line) Reservation {
+	t.Helper()
+	res, created, err := s.Reserve(context.Background(), ReserveInput{OrderID: order, CustomerID: cust, Lines: lines})
+	if err != nil || !created || res.Status != StatusActive {
+		t.Fatalf("reserve again: %+v created=%v err=%v", res, created, err)
+	}
+	return res
+}
+
+// expire lets the sweeper expire one reservation.
+func expire(t *testing.T, s *Store, id string) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := s.pool.Exec(ctx, `UPDATE reservations SET expires_at = now() - interval '5 minutes' WHERE id = $1`, id); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.ExpireDue(ctx, time.Now(), 100); err != nil || n != 1 {
+		t.Fatalf("expired %d err=%v", n, err)
+	}
+}
+
+func committedEvents(t *testing.T, s *Store) []events.ReservationCommittedData {
+	t.Helper()
+	var out []events.ReservationCommittedData
+	for _, raw := range outboxTypes(t, s)[events.TypeReservationCommitted] {
+		var d events.ReservationCommittedData
+		if err := json.Unmarshal(raw, &d); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, d)
+	}
+	return out
+}
+
+func TestShipmentNamingStaleReservationCommitsActiveOne(t *testing.T) {
+	for _, final := range []string{StatusExpired, StatusReleased} {
+		t.Run(final, func(t *testing.T) {
+			s := testStore(t)
+			ctx := context.Background()
+			cust := uuid.NewString()
+			seedSKU(t, s, cust, "S")
+			receive(t, s, cust, "AMS1", reservation.Line{SKU: "S", Quantity: 10})
+			order, shipment := uuid.NewString(), uuid.NewString()
+			line := reservation.Line{SKU: "S", Quantity: 3}
+
+			r1 := reserveAgain(t, s, cust, order, line)
+			if final == StatusExpired {
+				expire(t, s, r1.ID)
+			} else if err := s.Release(ctx, r1.ID); err != nil {
+				t.Fatal(err)
+			}
+			r2 := reserveAgain(t, s, cust, order, line)
+			if r2.ID == r1.ID {
+				t.Fatal("expected a new reservation")
+			}
+
+			ev := uuid.NewString()
+			dup, committed, id := ship(t, s, ev, r1.ID, order, cust, shipment)
+			if dup || !committed || id != r2.ID {
+				t.Fatalf("ship: dup=%v committed=%v id=%s, want %s", dup, committed, id, r2.ID)
+			}
+			// a redelivery, and a second event for the same shipment
+			if dup, _, _ := ship(t, s, ev, r1.ID, order, cust, shipment); !dup {
+				t.Error("redelivered event was processed twice")
+			}
+			if dup, committed, id := ship(t, s, uuid.NewString(), r1.ID, order, cust, shipment); dup || committed || id != r2.ID {
+				t.Errorf("second event: dup=%v committed=%v id=%s", dup, committed, id)
+			}
+			// a different shipment for the order has nothing left to commit
+			if _, committed, id := ship(t, s, uuid.NewString(), r1.ID, order, cust, uuid.NewString()); committed || id != "" {
+				t.Errorf("other shipment: committed=%v id=%s", committed, id)
+			}
+
+			if sl := stockOf(t, s, cust, "S", "AMS1"); sl.OnHand != 7 || sl.Reserved != 0 || sl.Available != 7 {
+				t.Errorf("stock = %+v", sl)
+			}
+			mv := movementsOf(t, s, cust, MovementCommit)
+			if len(mv) != 1 || mv[0].Quantity != -3 || mv[0].Reference != "shipment:"+shipment {
+				t.Errorf("commit movements = %+v", mv)
+			}
+			if got, _ := s.GetReservation(ctx, r1.ID); got.Status != final || got.ShipmentID != nil {
+				t.Errorf("stale reservation = %+v", got)
+			}
+			got, _ := s.GetReservation(ctx, r2.ID)
+			if got.Status != StatusCommitted || got.ShipmentID == nil || *got.ShipmentID != shipment {
+				t.Errorf("active reservation = %+v", got)
+			}
+			rc := committedEvents(t, s)
+			if len(rc) != 1 {
+				t.Fatalf("reservation.committed events = %d", len(rc))
+			}
+			if rc[0].ReservationID != r2.ID || rc[0].OrderID != order || rc[0].ShipmentID != shipment || rc[0].WarehouseCode != "AMS1" {
+				t.Errorf("reservation.committed data = %+v", rc[0])
+			}
+		})
+	}
+}
+
+func TestShipmentNamingUnknownReservationCommitsActiveOne(t *testing.T) {
+	s := testStore(t)
+	cust := uuid.NewString()
+	seedSKU(t, s, cust, "U")
+	receive(t, s, cust, "AMS1", reservation.Line{SKU: "U", Quantity: 4})
+	order, shipment := uuid.NewString(), uuid.NewString()
+	res := reserveAgain(t, s, cust, order, reservation.Line{SKU: "U", Quantity: 4})
+
+	// the event carries no customer id
+	if _, committed, id := ship(t, s, uuid.NewString(), uuid.NewString(), order, "", shipment); !committed || id != res.ID {
+		t.Fatalf("ship: committed=%v id=%s", committed, id)
+	}
+	if sl := stockOf(t, s, cust, "U", "AMS1"); sl.OnHand != 0 || sl.Reserved != 0 {
+		t.Errorf("stock = %+v", sl)
+	}
+	if rc := committedEvents(t, s); len(rc) != 1 || rc[0].ReservationID != res.ID {
+		t.Errorf("reservation.committed = %+v", rc)
+	}
+}
+
+func TestShipmentNamingStaleReservationWithoutActiveOne(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	cust := uuid.NewString()
+	seedSKU(t, s, cust, "N")
+	receive(t, s, cust, "AMS1", reservation.Line{SKU: "N", Quantity: 5})
+	order := uuid.NewString()
+	r1 := reserveAgain(t, s, cust, order, reservation.Line{SKU: "N", Quantity: 2})
+	expire(t, s, r1.ID)
+
+	ev := uuid.NewString()
+	for i := 0; i < 2; i++ {
+		if _, committed, id := ship(t, s, ev, r1.ID, order, cust, uuid.NewString()); committed || id != "" {
+			t.Errorf("ship: committed=%v id=%s", committed, id)
+		}
+	}
+	// an unknown id for an order without reservations
+	if _, committed, id := ship(t, s, uuid.NewString(), uuid.NewString(), uuid.NewString(), cust, uuid.NewString()); committed || id != "" {
+		t.Errorf("unknown: committed=%v id=%s", committed, id)
+	}
+
+	if sl := stockOf(t, s, cust, "N", "AMS1"); sl.OnHand != 5 || sl.Reserved != 0 {
+		t.Errorf("stock = %+v", sl)
+	}
+	if got, _ := s.GetReservation(ctx, r1.ID); got.Status != StatusExpired {
+		t.Errorf("reservation = %+v", got)
+	}
+	if mv := movementsOf(t, s, cust, MovementCommit); len(mv) != 0 {
+		t.Errorf("commit movements = %+v", mv)
+	}
+	if rc := committedEvents(t, s); len(rc) != 0 {
+		t.Errorf("reservation.committed = %+v", rc)
+	}
+	// the event is recorded, so it is acked and not redelivered
+	var n int
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM processed_events WHERE event_id = $1`, ev).Scan(&n); err != nil || n != 1 {
+		t.Errorf("processed_events rows = %d err=%v", n, err)
+	}
+}
+
+func TestShipmentNamingStaleReservationNeverCommitsAnotherOrder(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	cust, otherCust := uuid.NewString(), uuid.NewString()
+	seedSKU(t, s, cust, "O")
+	seedSKU(t, s, otherCust, "O")
+	receive(t, s, cust, "AMS1", reservation.Line{SKU: "O", Quantity: 9})
+	receive(t, s, otherCust, "AMS1", reservation.Line{SKU: "O", Quantity: 9})
+	line := reservation.Line{SKU: "O", Quantity: 2}
+
+	// order A: its reservation expired and was not replaced
+	orderA := uuid.NewString()
+	stale := reserveAgain(t, s, cust, orderA, line)
+	expire(t, s, stale.ID)
+	// order B of the same customer and order C of another customer are active
+	orderB, orderC := uuid.NewString(), uuid.NewString()
+	activeB := reserveAgain(t, s, cust, orderB, line)
+	activeC := reserveAgain(t, s, otherCust, orderC, line)
+
+	cases := []struct {
+		name                     string
+		named, order, customerID string
+	}{
+		{"own order has no active reservation", stale.ID, orderA, cust},
+		{"stale id of order A in an event for order B", stale.ID, orderB, cust},
+		{"stale id of order A in an event for another customer's order", stale.ID, orderC, otherCust},
+		{"unknown id, order of another customer", uuid.NewString(), orderC, cust},
+		{"unknown id, order B, wrong customer", uuid.NewString(), orderB, otherCust},
+	}
+	for _, c := range cases {
+		if dup, committed, id := ship(t, s, uuid.NewString(), c.named, c.order, c.customerID, uuid.NewString()); dup || committed || id != "" {
+			t.Errorf("%s: dup=%v committed=%v id=%s", c.name, dup, committed, id)
+		}
+	}
+
+	for _, r := range []Reservation{activeB, activeC} {
+		got, err := s.GetReservation(ctx, r.ID)
+		if err != nil || got.Status != StatusActive || got.ShipmentID != nil || !got.UpdatedAt.Equal(r.UpdatedAt) {
+			t.Errorf("reservation of order %s was touched: %+v err=%v", r.OrderID, got, err)
+		}
+	}
+	for _, c := range []string{cust, otherCust} {
+		if sl := stockOf(t, s, c, "O", "AMS1"); sl.OnHand != 9 || sl.Reserved != 2 {
+			t.Errorf("stock of %s = %+v", c, sl)
+		}
+		if mv := movementsOf(t, s, c, MovementCommit); len(mv) != 0 {
+			t.Errorf("commit movements of %s = %+v", c, mv)
+		}
+	}
+	if rc := committedEvents(t, s); len(rc) != 0 {
+		t.Errorf("reservation.committed = %+v", rc)
+	}
+
+	// the right event for order B still commits it
+	shipment := uuid.NewString()
+	if _, committed, id := ship(t, s, uuid.NewString(), uuid.NewString(), orderB, cust, shipment); !committed || id != activeB.ID {
+		t.Errorf("order B: committed=%v id=%s", committed, id)
+	}
+	if got, _ := s.GetReservation(ctx, activeC.ID); got.Status != StatusActive {
+		t.Errorf("order C reservation = %+v", got)
+	}
+}
+
+func TestConcurrentShipmentsNamingStaleReservationCommitOnce(t *testing.T) {
+	s := testStore(t)
+	cust := uuid.NewString()
+	seedSKU(t, s, cust, "P")
+	receive(t, s, cust, "AMS1", reservation.Line{SKU: "P", Quantity: 6})
+	order, shipment := uuid.NewString(), uuid.NewString()
+	line := reservation.Line{SKU: "P", Quantity: 2}
+	r1 := reserveAgain(t, s, cust, order, line)
+	expire(t, s, r1.ID)
+	r2 := reserveAgain(t, s, cust, order, line)
+
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	commits := 0
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ev := uuid.NewString()
+			var committed bool
+			_, err := s.ProcessOnce(ctx, ev, events.TypeShipmentCreated, func(tx pgx.Tx) error {
+				if _, err := s.CommitTx(ctx, tx, r1.ID, shipment, ev); !errors.Is(err, ErrNotFound) {
+					return errors.Join(errors.New("stale reservation was committable"), err)
+				}
+				var err error
+				_, committed, err = s.CommitActiveForOrderTx(ctx, tx, r1.ID, order, cust, shipment, ev)
+				return err
+			})
+			if err != nil {
+				t.Errorf("ship: %v", err)
+				return
+			}
+			if committed {
+				mu.Lock()
+				commits++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if commits != 1 {
+		t.Errorf("commits = %d", commits)
+	}
+	if sl := stockOf(t, s, cust, "P", "AMS1"); sl.OnHand != 4 || sl.Reserved != 0 {
+		t.Errorf("stock = %+v", sl)
+	}
+	if rc := committedEvents(t, s); len(rc) != 1 || rc[0].ReservationID != r2.ID {
+		t.Errorf("reservation.committed = %+v", rc)
+	}
+}
+
 func TestCommitReleasedReservationFails(t *testing.T) {
 	s := testStore(t)
 	ctx := context.Background()

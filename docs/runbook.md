@@ -21,6 +21,18 @@ voids the label and publishes `shipment.voided`: the ledger then shows a
 A reservation is never split over two warehouses. An order for 6 units with
 5 in AMS1 and 5 in LEJ1 is short even though 10 are available in total.
 
+## Worker logs `cannot commit reservation`
+
+A `shipment.created` named a reservation that is unknown, released or expired,
+and its order has no active reservation to commit instead. Nothing was
+committed and no `reservation.committed` was published, so the shipment waits.
+List the order's reservations with `GET /v1/reservations?order_id=<id>`. The
+event is acked and is not processed again: once core-api has reserved the
+order again, shipping has to publish a new `shipment.created`.
+
+A warning `shipment names a stale reservation` needs no action: the order's
+active reservation was committed in place of the one the event named.
+
 ## Messages in `inventory.events.dead`
 
 `parcelry.dlx` is a fanout exchange, so this queue also receives messages
