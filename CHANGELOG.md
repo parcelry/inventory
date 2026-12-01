@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.11.1 – 2026-12-01
+- Worker consumes `shipment.voided`: a committed reservation whose shipment is voided is restocked (`on_hand` restored, `restock` ledger movement) and ends as `released`.
+- New ledger movement type `restock` (migration 0015).
+
 ## 2.11.0 – 2026-11-24
 - Worker serves `/healthz` and `/readyz` on `WORKER_HEALTH_ADDR`.
 - Handler calls are bounded to 30 s so a hung connection cannot stall the queue.
