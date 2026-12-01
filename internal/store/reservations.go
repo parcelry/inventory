@@ -216,7 +216,8 @@ func (s *Store) Reserve(ctx context.Context, in ReserveInput) (res Reservation, 
 }
 
 // Release returns a reservation's stock. Releasing a reservation that is
-// already released or expired is a no-op; a committed one gives ErrCommitted.
+// already released or expired is a no-op; a committed one gives ErrCommitted
+// (committed stock only comes back through RestockVoidedTx).
 func (s *Store) Release(ctx context.Context, id string) error {
 	return s.inTx(ctx, func(tx pgx.Tx) error {
 		_, err := s.ReleaseTx(ctx, tx, id, StatusReleased)
@@ -321,6 +322,72 @@ func (s *Store) CommitTx(ctx context.Context, tx pgx.Tx, id, shipmentID, correla
 		}
 	}
 	return true, nil
+}
+
+// RestockVoidedTx reverses the commit of the reservation behind a voided
+// shipment: the goods never left the warehouse, so on_hand goes back up by
+// the reserved quantities and the reservation ends as released.
+//
+// The committed reservation is found through the order (or through the
+// shipment when the event carries no order id). If it recorded a shipment at
+// commit it must be the voided one; a reservation committed without a
+// shipment id is matched on the order alone. It reports the reservation that
+// was restocked; ok is false, and nothing changes, when there is no such
+// committed reservation (still active, already released or expired, already
+// restocked, unknown, or committed for another shipment).
+func (s *Store) RestockVoidedTx(ctx context.Context, tx pgx.Tx, shipmentID, orderID string) (reservationID string, ok bool, err error) {
+	var id string
+	if orderID != "" {
+		err = tx.QueryRow(ctx,
+			`SELECT id FROM reservations WHERE order_id = $1 AND status = 'committed'`, orderID).Scan(&id)
+	} else {
+		err = tx.QueryRow(ctx,
+			`SELECT id FROM reservations WHERE shipment_id = $1 AND status = 'committed' LIMIT 1`, shipmentID).Scan(&id)
+	}
+	if isNoRows(err) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	// The status is checked again under the row lock: a concurrent void of
+	// the same shipment waits here and then sees the reservation released.
+	res, lines, err := getReservation(ctx, tx, id, true)
+	if err != nil {
+		return "", false, err
+	}
+	if res.Status != StatusCommitted {
+		return "", false, nil
+	}
+	if res.ShipmentID != nil && *res.ShipmentID != shipmentID {
+		return "", false, nil
+	}
+	reference := "shipment:" + shipmentID
+	if res.ShipmentID == nil {
+		reference = "order:" + res.OrderID
+	}
+	for _, l := range lines {
+		tag, err := tx.Exec(ctx, `
+			UPDATE stock_levels SET on_hand = on_hand + $3, updated_at = now()
+			WHERE item_id = $1 AND warehouse_id = $2`, l.itemID, res.warehouseID, l.qty)
+		if err != nil {
+			return "", false, err
+		}
+		if tag.RowsAffected() != 1 {
+			return "", false, fmt.Errorf("restock %s: no stock row for %s", id, l.sku)
+		}
+		if _, err := insertMovement(ctx, tx, l.itemID, res.warehouseID, MovementRestock, l.qty, reference, "shipment voided"); err != nil {
+			return "", false, err
+		}
+		if err := refreshLowStock(ctx, tx, l.itemID, res.warehouseID); err != nil {
+			return "", false, err
+		}
+	}
+	if _, err := tx.Exec(ctx,
+		`UPDATE reservations SET status = $2, updated_at = now() WHERE id = $1`, id, StatusReleased); err != nil {
+		return "", false, err
+	}
+	return id, true, nil
 }
 
 // ExpireDue releases active reservations whose expiry has passed and queues

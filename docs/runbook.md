@@ -12,6 +12,12 @@ Owner: `@parcelry/wms-team` (#wms-oncall).
    `order.cancelled` event. If the worker was down they are released by the
    sweeper once they expire.
 
+If the order was cancelled after its reservation was committed, the
+`order.cancelled` event changes nothing. The stock comes back when shipping
+voids the label and publishes `shipment.voided`: the ledger then shows a
+`restock` movement with reference `shipment:<id>` and the reservation is
+`released`.
+
 A reservation is never split over two warehouses. An order for 6 units with
 5 in AMS1 and 5 in LEJ1 is short even though 10 are available in total.
 

@@ -19,6 +19,7 @@ const (
 	TypeProductUpdated       = "product.updated"
 	TypeOrderCancelled       = "order.cancelled"
 	TypeShipmentCreated      = "shipment.created"
+	TypeShipmentVoided       = "shipment.voided"
 	TypeReservationCommitted = "reservation.committed"
 	TypeReservationExpired   = "reservation.expired"
 	TypeStockLow             = "stock.low"
@@ -140,6 +141,12 @@ type ShipmentCreatedData struct {
 	CustomerID    string `json:"customer_id"`
 	ReservationID string `json:"reservation_id"`
 	WarehouseCode string `json:"warehouse_code"`
+}
+
+type ShipmentVoidedData struct {
+	ShipmentID string `json:"shipment_id"`
+	OrderID    string `json:"order_id"`
+	Reason     string `json:"reason"`
 }
 
 type OrderCancelledData struct {

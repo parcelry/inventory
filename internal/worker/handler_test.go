@@ -17,8 +17,12 @@ type fakeStore struct {
 	commits   []string
 	releases  []string
 	activeFor map[string]string
+	restocks  []string
 	commitErr error
 	relErr    error
+	// restockFor maps a committed shipment to its reservation.
+	restockFor map[string]string
+	restockErr error
 }
 
 func newFake() *fakeStore {
@@ -52,6 +56,19 @@ func (f *fakeStore) ReleaseTx(_ context.Context, _ pgx.Tx, id, _ string) (bool, 
 	}
 	f.releases = append(f.releases, id)
 	return true, nil
+}
+func (f *fakeStore) RestockVoidedTx(_ context.Context, _ pgx.Tx, shipmentID, orderID string) (string, bool, error) {
+	if f.restockErr != nil {
+		return "", false, f.restockErr
+	}
+	id, ok := f.restockFor[shipmentID]
+	if !ok {
+		return "", false, nil
+	}
+	// like the store: a restocked reservation is no longer committed
+	delete(f.restockFor, shipmentID)
+	f.restocks = append(f.restocks, id+"/"+shipmentID+"/"+orderID)
+	return id, true, nil
 }
 func (f *fakeStore) ActiveReservationForOrder(_ context.Context, _ pgx.Tx, orderID string) (string, error) {
 	if id, ok := f.activeFor[orderID]; ok {
@@ -173,6 +190,105 @@ func TestOrderCancelled(t *testing.T) {
 	h = NewHandler(f)
 	if err := h.Handle(context.Background(), env(events.TypeOrderCancelled, `{"order_id":"`+ordID+`","reservation_id":"`+resID+`"}`)); err != nil {
 		t.Errorf("got %v", err)
+	}
+}
+
+func voided(eventID, data string) events.Envelope {
+	return events.Envelope{ID: eventID, Type: events.TypeShipmentVoided, Version: 2, Data: []byte(data)}
+}
+
+func TestShipmentVoidedRestocksOnce(t *testing.T) {
+	f := newFake()
+	f.restockFor = map[string]string{shpID: resID}
+	h := NewHandler(f)
+	data := `{"shipment_id":"` + shpID + `","order_id":"` + ordID + `","reason":"order cancelled","extra":1}`
+
+	// first delivery, a redelivery of it, and a second event for the same shipment
+	for _, id := range []string{evID, evID, "66666666-6666-4666-8666-666666666666"} {
+		if err := h.Handle(context.Background(), voided(id, data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(f.restocks) != 1 || f.restocks[0] != resID+"/"+shpID+"/"+ordID {
+		t.Errorf("restocks = %v", f.restocks)
+	}
+	if len(f.releases) != 0 || len(f.commits) != 0 {
+		t.Errorf("void must not release or commit: releases=%v commits=%v", f.releases, f.commits)
+	}
+}
+
+func TestShipmentVoidedWithoutCommittedReservationIsAcked(t *testing.T) {
+	f := newFake()
+	h := NewHandler(f)
+	if err := h.Handle(context.Background(), voided(evID, `{"shipment_id":"`+shpID+`","order_id":"`+ordID+`","reason":"x"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.restocks) != 0 {
+		t.Errorf("restocks = %v", f.restocks)
+	}
+	if !f.seen[evID] {
+		t.Error("event should be recorded as processed")
+	}
+}
+
+func TestShipmentVoidedIDs(t *testing.T) {
+	// ids are passed on in canonical form; a malformed one is dropped
+	f := newFake()
+	f.restockFor = map[string]string{shpID: resID}
+	h := NewHandler(f)
+	if err := h.Handle(context.Background(), voided(evID, `{"shipment_id":"`+shpID+`","order_id":"not-a-uuid"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.restocks) != 1 || f.restocks[0] != resID+"/"+shpID+"/" {
+		t.Errorf("restocks = %v", f.restocks)
+	}
+	if got := canonicalUUID("AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"); got != "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" {
+		t.Errorf("canonicalUUID = %q", got)
+	}
+
+	// neither id usable: nothing to match on, do not retry
+	h = NewHandler(newFake())
+	for _, data := range []string{`{"reason":"x"}`, `{"shipment_id":"1","order_id":""}`, `[1]`} {
+		if err := h.Handle(context.Background(), voided(evID, data)); !errors.Is(err, events.ErrPermanent) {
+			t.Errorf("%s: got %v", data, err)
+		}
+	}
+}
+
+func TestShipmentVoidedTransientErrorIsRetried(t *testing.T) {
+	f := newFake()
+	f.restockErr = errors.New("connection reset")
+	h := NewHandler(f)
+	err := h.Handle(context.Background(), voided(evID, `{"shipment_id":"`+shpID+`","order_id":"`+ordID+`"}`))
+	if err == nil || errors.Is(err, events.ErrPermanent) {
+		t.Errorf("transient error must be returned for retry, got %v", err)
+	}
+	if f.seen[evID] {
+		t.Error("failed event must not be marked processed")
+	}
+}
+
+func TestOrderCancelledAfterCommitLeavesStockToVoid(t *testing.T) {
+	f := newFake()
+	f.relErr = store.ErrCommitted
+	f.restockFor = map[string]string{shpID: resID}
+	h := NewHandler(f)
+	if err := h.Handle(context.Background(), env(events.TypeOrderCancelled, `{"order_id":"`+ordID+`","reservation_id":"`+resID+`"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.restocks) != 0 || len(f.releases) != 0 {
+		t.Errorf("order.cancelled must not touch committed stock: restocks=%v releases=%v", f.restocks, f.releases)
+	}
+}
+
+func TestConsumedTypesAreHandled(t *testing.T) {
+	// every bound routing key must reach a handler, not the ignore branch
+	for _, typ := range events.ConsumedTypes {
+		f := newFake()
+		_ = NewHandler(f).Handle(context.Background(), env(typ, `{"customer_id":"`+cust+`","sku":"S","shipment_id":"`+shpID+`","order_id":"`+ordID+`"}`))
+		if !f.seen[evID] {
+			t.Errorf("%s is bound but not handled", typ)
+		}
 	}
 }
 

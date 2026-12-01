@@ -22,6 +22,7 @@ type Store interface {
 	CommitTx(ctx context.Context, tx pgx.Tx, id, shipmentID, correlationID string) (bool, error)
 	ReleaseTx(ctx context.Context, tx pgx.Tx, id, final string) (bool, error)
 	ActiveReservationForOrder(ctx context.Context, tx pgx.Tx, orderID string) (string, error)
+	RestockVoidedTx(ctx context.Context, tx pgx.Tx, shipmentID, orderID string) (string, bool, error)
 }
 
 type Handler struct {
@@ -57,6 +58,16 @@ func (h *Handler) Handle(ctx context.Context, env events.Envelope) error {
 		}
 		fn = func(tx pgx.Tx) error { return h.commit(ctx, tx, log, env, d) }
 
+	case events.TypeShipmentVoided:
+		var d events.ShipmentVoidedData
+		if err := decode(env, &d); err != nil {
+			return err
+		}
+		if !isUUID(d.ShipmentID) && !isUUID(d.OrderID) {
+			return fmt.Errorf("%s without shipment_id/order_id: %w", env.Type, events.ErrPermanent)
+		}
+		fn = func(tx pgx.Tx) error { return h.restock(ctx, tx, log, d) }
+
 	case events.TypeOrderCancelled:
 		var d events.OrderCancelledData
 		if err := decode(env, &d); err != nil {
@@ -91,6 +102,16 @@ func decode(env events.Envelope, v any) error {
 func isUUID(s string) bool {
 	_, err := uuid.Parse(s)
 	return err == nil
+}
+
+// canonicalUUID returns s in lower-case hyphenated form, or "" if it is not
+// a UUID.
+func canonicalUUID(s string) string {
+	u, err := uuid.Parse(s)
+	if err != nil {
+		return ""
+	}
+	return u.String()
 }
 
 func (h *Handler) upsertProduct(ctx context.Context, tx pgx.Tx, d events.ProductData) error {
@@ -180,8 +201,24 @@ func (h *Handler) cancel(ctx context.Context, tx pgx.Tx, log *slog.Logger, d eve
 		log.Warn("cancelled order references unknown reservation", "reservation_id", id)
 		return nil
 	case errors.Is(err, store.ErrCommitted):
-		log.Warn("order cancelled after its reservation was committed; stock stays shipped", "reservation_id", id, "order_id", d.OrderID)
+		log.Info("order cancelled after its reservation was committed; stock is returned when the shipment is voided", "reservation_id", id, "order_id", d.OrderID)
 		return nil
 	}
 	return err
+}
+
+// restock puts the stock of a voided shipment back on hand. Only a committed
+// reservation has stock to return: an active one is released by
+// order.cancelled, and anything else was already dealt with.
+func (h *Handler) restock(ctx context.Context, tx pgx.Tx, log *slog.Logger, d events.ShipmentVoidedData) error {
+	id, ok, err := h.store.RestockVoidedTx(ctx, tx, canonicalUUID(d.ShipmentID), canonicalUUID(d.OrderID))
+	if err != nil {
+		return err
+	}
+	if !ok {
+		log.Info("shipment voided without a committed reservation; nothing to restock", "shipment_id", d.ShipmentID, "order_id", d.OrderID)
+		return nil
+	}
+	log.Info("shipment voided; committed stock returned", "reservation_id", id, "shipment_id", d.ShipmentID, "order_id", d.OrderID, "reason", d.Reason)
+	return nil
 }

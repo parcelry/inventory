@@ -41,6 +41,7 @@ const (
 	MovementReserve    = "reserve"
 	MovementRelease    = "release"
 	MovementCommit     = "commit"
+	MovementRestock    = "restock"
 )
 
 type Warehouse struct {

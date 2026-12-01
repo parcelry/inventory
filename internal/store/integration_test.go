@@ -510,6 +510,403 @@ func TestCommitReservation(t *testing.T) {
 	}
 }
 
+// commitFor reserves and commits one order the way the worker does.
+func commitFor(t *testing.T, s *Store, cust, order, shipment string, lines ...reservation.Line) Reservation {
+	t.Helper()
+	ctx := context.Background()
+	res, created, err := s.Reserve(ctx, ReserveInput{OrderID: order, CustomerID: cust, Lines: lines})
+	if err != nil || !created {
+		t.Fatalf("reserve: created=%v err=%v", created, err)
+	}
+	err = s.inTx(ctx, func(tx pgx.Tx) error {
+		_, err := s.CommitTx(ctx, tx, res.ID, shipment, "")
+		return err
+	})
+	if err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	return res
+}
+
+// void handles one shipment.voided event the way the worker does.
+func void(t *testing.T, s *Store, eventID, shipment, order string) (dup, restocked bool, id string) {
+	t.Helper()
+	ctx := context.Background()
+	dup, err := s.ProcessOnce(ctx, eventID, events.TypeShipmentVoided, func(tx pgx.Tx) error {
+		var err error
+		id, restocked, err = s.RestockVoidedTx(ctx, tx, shipment, order)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("void: %v", err)
+	}
+	return dup, restocked, id
+}
+
+func movementsOf(t *testing.T, s *Store, cust, typ string) []Movement {
+	t.Helper()
+	mv, _, err := s.ListMovements(context.Background(), MovementFilter{CustomerID: cust})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []Movement
+	for _, m := range mv {
+		if m.Type == typ {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func TestVoidedShipmentRestocksCommittedReservation(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	cust := uuid.NewString()
+	seedSKU(t, s, cust, "V1")
+	seedSKU(t, s, cust, "V2")
+	receive(t, s, cust, "AMS1", reservation.Line{SKU: "V1", Quantity: 93}, reservation.Line{SKU: "V2", Quantity: 10})
+	receive(t, s, cust, "LEJ1", reservation.Line{SKU: "V1", Quantity: 7})
+	order, shipment := uuid.NewString(), uuid.NewString()
+	res := commitFor(t, s, cust, order, shipment,
+		reservation.Line{SKU: "V1", Quantity: 4}, reservation.Line{SKU: "V2", Quantity: 1})
+
+	if sl := stockOf(t, s, cust, "V1", "AMS1"); sl.OnHand != 89 || sl.Reserved != 0 {
+		t.Fatalf("stock after commit = %+v", sl)
+	}
+
+	ev := uuid.NewString()
+	dup, restocked, id := void(t, s, ev, shipment, order)
+	if dup || !restocked || id != res.ID {
+		t.Fatalf("first void: dup=%v restocked=%v id=%s", dup, restocked, id)
+	}
+	// the same event redelivered, then a second event for the same shipment
+	if dup, _, _ := void(t, s, ev, shipment, order); !dup {
+		t.Error("redelivered event was processed twice")
+	}
+	if dup, restocked, _ := void(t, s, uuid.NewString(), shipment, order); dup || restocked {
+		t.Errorf("second void: dup=%v restocked=%v", dup, restocked)
+	}
+
+	if sl := stockOf(t, s, cust, "V1", "AMS1"); sl.OnHand != 93 || sl.Reserved != 0 || sl.Available != 93 {
+		t.Errorf("V1@AMS1 = %+v", sl)
+	}
+	if sl := stockOf(t, s, cust, "V2", "AMS1"); sl.OnHand != 10 || sl.Reserved != 0 {
+		t.Errorf("V2@AMS1 = %+v", sl)
+	}
+	if sl := stockOf(t, s, cust, "V1", "LEJ1"); sl.OnHand != 7 || sl.Reserved != 0 {
+		t.Errorf("other warehouse touched: %+v", sl)
+	}
+
+	got, err := s.GetReservation(ctx, res.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != StatusReleased || got.ShipmentID == nil || *got.ShipmentID != shipment {
+		t.Errorf("reservation = %+v", got)
+	}
+
+	restocks := movementsOf(t, s, cust, MovementRestock)
+	if len(restocks) != 2 {
+		t.Fatalf("restock movements = %+v", restocks)
+	}
+	qty := map[string]int{}
+	for _, m := range restocks {
+		qty[m.SKU] = m.Quantity
+		if m.WarehouseCode != "AMS1" || m.Reference != "shipment:"+shipment || m.Reason != "shipment voided" {
+			t.Errorf("restock movement = %+v", m)
+		}
+	}
+	if qty["V1"] != 4 || qty["V2"] != 1 {
+		t.Errorf("restock quantities = %v", qty)
+	}
+	if n := len(movementsOf(t, s, cust, MovementRelease)); n != 0 {
+		t.Errorf("a restock is not a release, got %d release movements", n)
+	}
+	// on_hand is the sum of the ledger entries that move goods
+	var ledger int
+	err = s.pool.QueryRow(ctx, `
+		SELECT sum(m.quantity)::int FROM stock_movements m JOIN items i ON i.id = m.item_id
+		WHERE i.customer_id = $1 AND i.item_code = 'V1' AND m.movement_type IN ('receipt', 'adjustment', 'commit', 'restock')`,
+		cust).Scan(&ledger)
+	if err != nil || ledger != 100 {
+		t.Errorf("ledger sum for V1 = %d, err %v", ledger, err)
+	}
+
+	// the DELETE path is unchanged: nothing more to give back
+	if err := s.Release(ctx, res.ID); err != nil {
+		t.Errorf("release after restock: %v", err)
+	}
+	if sl := stockOf(t, s, cust, "V1", "AMS1"); sl.OnHand != 93 || sl.Reserved != 0 {
+		t.Errorf("stock after release = %+v", sl)
+	}
+	// and a late shipment.created cannot commit it again
+	err = s.inTx(ctx, func(tx pgx.Tx) error {
+		_, err := s.CommitTx(ctx, tx, res.ID, shipment, "")
+		return err
+	})
+	if !errors.Is(err, ErrNotFound) {
+		t.Errorf("commit after restock: %v", err)
+	}
+}
+
+func TestReserveAfterVoidCreatesNewReservation(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	cust := uuid.NewString()
+	seedSKU(t, s, cust, "RV")
+	receive(t, s, cust, "AMS1", reservation.Line{SKU: "RV", Quantity: 5})
+	order, shipment := uuid.NewString(), uuid.NewString()
+	lines := []reservation.Line{{SKU: "RV", Quantity: 5}}
+	first := commitFor(t, s, cust, order, shipment, lines...)
+
+	if _, restocked, _ := void(t, s, uuid.NewString(), shipment, order); !restocked {
+		t.Fatal("void did not restock")
+	}
+	// all 5 are needed again, so this only works if the stock really came back
+	second, created, err := s.Reserve(ctx, ReserveInput{OrderID: order, CustomerID: cust, Lines: lines})
+	if err != nil || !created {
+		t.Fatalf("reserve after void: created=%v err=%v", created, err)
+	}
+	if second.ID == first.ID || second.Status != StatusActive || second.ShipmentID != nil {
+		t.Errorf("expected a fresh active reservation, got %+v (first %s)", second, first.ID)
+	}
+	if sl := stockOf(t, s, cust, "RV", "AMS1"); sl.OnHand != 5 || sl.Reserved != 5 {
+		t.Errorf("stock = %+v", sl)
+	}
+
+	// The new reservation ships under another shipment. A repeated void of
+	// the first shipment must not touch it, before or after its commit.
+	if _, restocked, _ := void(t, s, uuid.NewString(), shipment, order); restocked {
+		t.Error("void of the old shipment restocked an active reservation")
+	}
+	shipment2 := uuid.NewString()
+	err = s.inTx(ctx, func(tx pgx.Tx) error {
+		_, err := s.CommitTx(ctx, tx, second.ID, shipment2, "")
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, restocked, _ := void(t, s, uuid.NewString(), shipment, order); restocked {
+		t.Error("void of the old shipment restocked the new shipment's reservation")
+	}
+	if sl := stockOf(t, s, cust, "RV", "AMS1"); sl.OnHand != 0 || sl.Reserved != 0 {
+		t.Errorf("stock = %+v", sl)
+	}
+	if _, total, _ := s.ListReservations(ctx, ReservationFilter{OrderID: order}); total != 2 {
+		t.Errorf("reservations for order = %d", total)
+	}
+}
+
+func TestVoidWithoutCommittedReservationIsNoop(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	cust := uuid.NewString()
+	seedSKU(t, s, cust, "N")
+	receive(t, s, cust, "AMS1", reservation.Line{SKU: "N", Quantity: 6})
+	lines := []reservation.Line{{SKU: "N", Quantity: 2}}
+
+	check := func(what string, onHand, reserved int) {
+		t.Helper()
+		if sl := stockOf(t, s, cust, "N", "AMS1"); sl.OnHand != onHand || sl.Reserved != reserved {
+			t.Errorf("%s: stock = %+v", what, sl)
+		}
+		if n := len(movementsOf(t, s, cust, MovementRestock)); n != 0 {
+			t.Errorf("%s: %d restock movements", what, n)
+		}
+	}
+
+	// unknown order and shipment
+	if _, restocked, _ := void(t, s, uuid.NewString(), uuid.NewString(), uuid.NewString()); restocked {
+		t.Error("unknown reservation restocked")
+	}
+	check("unknown", 6, 0)
+
+	// active: left to order.cancelled
+	order := uuid.NewString()
+	active, _, err := s.Reserve(ctx, ReserveInput{OrderID: order, CustomerID: cust, Lines: lines})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, restocked, _ := void(t, s, uuid.NewString(), uuid.NewString(), order); restocked {
+		t.Error("active reservation restocked")
+	}
+	check("active", 6, 2)
+	if got, _ := s.GetReservation(ctx, active.ID); got.Status != StatusActive {
+		t.Errorf("active reservation became %s", got.Status)
+	}
+
+	// released
+	if err := s.Release(ctx, active.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, restocked, _ := void(t, s, uuid.NewString(), uuid.NewString(), order); restocked {
+		t.Error("released reservation restocked")
+	}
+	check("released", 6, 0)
+
+	// expired
+	order2 := uuid.NewString()
+	exp, _, err := s.Reserve(ctx, ReserveInput{OrderID: order2, CustomerID: cust, Lines: lines})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = s.inTx(ctx, func(tx pgx.Tx) error {
+		_, err := s.ReleaseTx(ctx, tx, exp.ID, StatusExpired)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, restocked, _ := void(t, s, uuid.NewString(), uuid.NewString(), order2); restocked {
+		t.Error("expired reservation restocked")
+	}
+	check("expired", 6, 0)
+	if got, _ := s.GetReservation(ctx, exp.ID); got.Status != StatusExpired {
+		t.Errorf("expired reservation became %s", got.Status)
+	}
+
+	// committed, but for another shipment
+	order3, shipment3 := uuid.NewString(), uuid.NewString()
+	committed := commitFor(t, s, cust, order3, shipment3, lines...)
+	if _, restocked, _ := void(t, s, uuid.NewString(), uuid.NewString(), order3); restocked {
+		t.Error("void of another shipment restocked")
+	}
+	if _, restocked, _ := void(t, s, uuid.NewString(), "", order3); restocked {
+		t.Error("void without shipment id restocked a reservation that has one")
+	}
+	check("other shipment", 4, 0)
+	if got, _ := s.GetReservation(ctx, committed.ID); got.Status != StatusCommitted {
+		t.Errorf("committed reservation became %s", got.Status)
+	}
+}
+
+func TestVoidMatchesByOrderOrShipmentAlone(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	cust := uuid.NewString()
+	seedSKU(t, s, cust, "M")
+	receive(t, s, cust, "LEJ1", reservation.Line{SKU: "M", Quantity: 9})
+	lines := []reservation.Line{{SKU: "M", Quantity: 3}}
+
+	// committed without a shipment id: matched on the order
+	order := uuid.NewString()
+	res := commitFor(t, s, cust, order, "", lines...)
+	if got, _ := s.GetReservation(ctx, res.ID); got.Status != StatusCommitted || got.ShipmentID != nil {
+		t.Fatalf("reservation = %+v", got)
+	}
+	if _, restocked, id := void(t, s, uuid.NewString(), uuid.NewString(), order); !restocked || id != res.ID {
+		t.Fatalf("void by order: restocked=%v id=%s", restocked, id)
+	}
+	mv := movementsOf(t, s, cust, MovementRestock)
+	if len(mv) != 1 || mv[0].Reference != "order:"+order || mv[0].Quantity != 3 || mv[0].WarehouseCode != "LEJ1" {
+		t.Errorf("restock movements = %+v", mv)
+	}
+
+	// event without an order id: matched on the stored shipment id
+	order2, shipment2 := uuid.NewString(), uuid.NewString()
+	res2 := commitFor(t, s, cust, order2, shipment2, lines...)
+	if _, restocked, id := void(t, s, uuid.NewString(), shipment2, ""); !restocked || id != res2.ID {
+		t.Fatalf("void by shipment: restocked=%v id=%s", restocked, id)
+	}
+	if sl := stockOf(t, s, cust, "M", "LEJ1"); sl.OnHand != 9 || sl.Reserved != 0 {
+		t.Errorf("stock = %+v", sl)
+	}
+}
+
+func TestConcurrentVoidsRestockOnce(t *testing.T) {
+	s := testStore(t)
+	cust := uuid.NewString()
+	seedSKU(t, s, cust, "CV")
+	receive(t, s, cust, "AMS1", reservation.Line{SKU: "CV", Quantity: 20})
+	order, shipment := uuid.NewString(), uuid.NewString()
+	commitFor(t, s, cust, order, shipment, reservation.Line{SKU: "CV", Quantity: 6})
+
+	const n = 8
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	restocks := 0
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var ok bool
+			_, err := s.ProcessOnce(context.Background(), uuid.NewString(), events.TypeShipmentVoided, func(tx pgx.Tx) error {
+				var err error
+				_, ok, err = s.RestockVoidedTx(context.Background(), tx, shipment, order)
+				return err
+			})
+			if err != nil {
+				t.Error(err)
+			}
+			if ok {
+				mu.Lock()
+				restocks++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if restocks != 1 {
+		t.Errorf("restocked %d times", restocks)
+	}
+	if sl := stockOf(t, s, cust, "CV", "AMS1"); sl.OnHand != 20 || sl.Reserved != 0 {
+		t.Errorf("stock = %+v", sl)
+	}
+	if n := len(movementsOf(t, s, cust, MovementRestock)); n != 1 {
+		t.Errorf("restock movements = %d", n)
+	}
+}
+
+func TestRestockRearmsLowStockAlert(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	cust := uuid.NewString()
+	seedSKU(t, s, cust, "L")
+	if _, err := s.SetReorderPoint(ctx, cust, "L", 5); err != nil {
+		t.Fatal(err)
+	}
+	receive(t, s, cust, "AMS1", reservation.Line{SKU: "L", Quantity: 8})
+	alerted := func() bool {
+		t.Helper()
+		var a bool
+		err := s.pool.QueryRow(ctx, `
+			SELECT sl.low_alerted_at IS NOT NULL FROM stock_levels sl JOIN items i ON i.id = sl.item_id
+			WHERE i.customer_id = $1 AND i.item_code = 'L'`, cust).Scan(&a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+
+	// reserving 4 leaves 4 available: low, one alert
+	order, shipment := uuid.NewString(), uuid.NewString()
+	commitFor(t, s, cust, order, shipment, reservation.Line{SKU: "L", Quantity: 4})
+	if !alerted() {
+		t.Fatal("expected the row to be alerted after the commit")
+	}
+	if n := len(outboxTypes(t, s)[events.TypeStockLow]); n != 1 {
+		t.Fatalf("stock.low events = %d", n)
+	}
+
+	// the void brings available back to 8: no new alert, and the row is re-armed
+	if _, restocked, _ := void(t, s, uuid.NewString(), shipment, order); !restocked {
+		t.Fatal("void did not restock")
+	}
+	if alerted() {
+		t.Error("alert state not cleared by the restock")
+	}
+	if n := len(outboxTypes(t, s)[events.TypeStockLow]); n != 1 {
+		t.Errorf("stock.low events after restock = %d", n)
+	}
+
+	// the next low episode alerts again
+	commitFor(t, s, cust, uuid.NewString(), uuid.NewString(), reservation.Line{SKU: "L", Quantity: 4})
+	if n := len(outboxTypes(t, s)[events.TypeStockLow]); n != 2 {
+		t.Errorf("stock.low events after second episode = %d", n)
+	}
+}
+
 func TestCommitReleasedReservationFails(t *testing.T) {
 	s := testStore(t)
 	ctx := context.Background()

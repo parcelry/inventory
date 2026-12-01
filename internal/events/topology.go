@@ -18,6 +18,7 @@ var ConsumedTypes = []string{
 	TypeProductCreated,
 	TypeProductUpdated,
 	TypeShipmentCreated,
+	TypeShipmentVoided,
 	TypeOrderCancelled,
 }
 

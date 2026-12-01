@@ -86,18 +86,27 @@ insufficient_stock` with the short lines in `error.details`.
 ## Reservations
 
 A reservation moves through `active` → `committed`, or `active` → `released` /
-`expired`.
+`expired`. A committed reservation whose shipment is voided ends as `released`.
 
 - **reserve** raises `reserved` on the stock rows of the chosen warehouse.
 - **commit** happens when shipping publishes `shipment.created`: `on_hand` and
   `reserved` both drop, and `reservation.committed` is published.
-- **release** (core-api cancelling an order) gives the stock back.
+- **release** (core-api cancelling an order) gives the stock back. A committed
+  reservation cannot be released: `DELETE /internal/reservations/{id}` answers
+  `409`.
+- **restock** happens when shipping publishes `shipment.voided` for a
+  committed reservation (the label was voided before the carrier picked the
+  parcel up): `on_hand` goes back up by the reserved quantities in the
+  reservation's warehouse and the reservation becomes `released`. The
+  reservation is matched on the shipment id stored at commit, or on the order
+  id if none was stored. A void for a reservation that is not committed
+  changes nothing. Reserving again for the order creates a new reservation.
 - A reservation that is still active after `RESERVATION_TTL_HOURS` is released
   by the sweeper, and `reservation.expired` is published so core-api can put
   the order on hold again.
 
 Every change to a stock row is written to the movement ledger
-(`receipt`, `adjustment`, `reserve`, `release`, `commit`).
+(`receipt`, `adjustment`, `reserve`, `release`, `commit`, `restock`).
 
 ## Events
 
@@ -108,6 +117,7 @@ Consumed from queue `inventory.events` on exchange `parcelry.events`:
 | `product.created`   | upsert SKU                               |
 | `product.updated`   | upsert SKU                               |
 | `shipment.created`  | commit the reservation                   |
+| `shipment.voided`   | restock the reservation if committed     |
 | `order.cancelled`   | release the reservation if still active  |
 
 Published: `reservation.committed`, `reservation.expired`, `stock.low`.
